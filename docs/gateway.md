@@ -45,7 +45,9 @@ The ordinary HTTP serving process has no login or callback endpoint.
 
 ## Container first start
 
-HTTP mode starts native enrollment when credentials are absent. Open the latest authorization URL in the application logs in a private browser window and sign in with the previously enrolled account. The enrollment listener stays up and issues a fresh URL every five minutes until sign-in succeeds. During enrollment, the gateway receives HTTP 503 from `/mcp`. A TCP probe checks callback reachability. Verify MCP tool discovery after sign-in. Subsequent starts reuse the session from the private persistent state directory.
+HTTP mode starts native enrollment when credentials are absent. Open the latest authorization URL in the application logs in a private browser window and sign in with the previously enrolled account. The enrollment listener stays up and replaces the URL each time its window expires. During enrollment, the gateway receives HTTP 503 from `/mcp`. A TCP probe checks callback reachability. Verify MCP tool discovery after sign-in. Subsequent starts reuse the session from the private persistent state directory.
+
+The window defaults to five minutes. For an attended 30-minute window, set the BookOrbit server's `OIDC_STATE_TTL_SECS=1860` and the connector's `SSO_ENROLLMENT_TTL_SECONDS=1800`. The extra minute gives BookOrbit's state time to survive the callback exchange. The BookOrbit setting applies to all its OIDC sign-ins. Each attempt remains single-use and bound to its own state, nonce and PKCE verifier. HTTP 400 diagnostics log only which check failed.
 
 ## Native SSO enrollment
 
@@ -79,7 +81,7 @@ sign-in. This bounded command uses BookOrbit's public provider discovery and
 server-generated state, PKCE S256 and nonce, then calls BookOrbit's native OIDC
 callback API. BookOrbit owns code exchange, IdP credentials, identity validation
 and account mapping. The connector stores a mode-0600 native session atomically
-and exits after success or a five-minute timeout. It refuses to replace an existing credential-bearing session and pins re-enrollment to the previous BookOrbit user ID. No password, IdP client secret, copied browser cookie or
+and exits after success or the configured enrollment timeout. It refuses to replace an existing credential-bearing session and pins re-enrollment to the previous BookOrbit user ID. No password, IdP client secret, copied browser cookie or
 standalone authentication bridge is involved.
 
 Start the normal connector using the same installed entry point. On an expired

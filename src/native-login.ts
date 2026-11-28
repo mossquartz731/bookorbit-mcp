@@ -20,6 +20,12 @@ const linkedIdentitiesSchema = z.array(
 
 class UnexpectedEnrollmentIdentityError extends Error {}
 
+class InvalidCallbackError extends Error {
+  constructor(readonly reason: "invalid_state" | "invalid_code" | "idp_error") {
+    super("Invalid SSO callback.");
+  }
+}
+
 /** Reuse BookOrbit's allowed web callback without taking over its normal reader callback. */
 export function validateRedirect(baseUrl: string, raw: string): URL {
   const redirect = new URL(raw);
@@ -44,13 +50,13 @@ export function validateRedirect(baseUrl: string, raw: string): URL {
 export function callbackCode(url: URL, state: string): string {
   if (
     url.searchParams.getAll("state").length !== 1 ||
-    url.searchParams.get("state") !== state ||
-    url.searchParams.getAll("code").length !== 1 ||
-    url.searchParams.has("error")
+    url.searchParams.get("state") !== state
   )
-    throw new Error("Invalid SSO callback.");
-  const code = url.searchParams.get("code");
-  if (!code || code.length > 2048) throw new Error("Invalid SSO callback.");
+    throw new InvalidCallbackError("invalid_state");
+  if (url.searchParams.has("error")) throw new InvalidCallbackError("idp_error");
+  const [code, ...duplicates] = url.searchParams.getAll("code");
+  if (!code || duplicates.length || code.length > 2048)
+    throw new InvalidCallbackError("invalid_code");
   return code;
 }
 
@@ -60,6 +66,9 @@ export async function nativeLogin(
   { env = process.env, continuous = false } = {},
 ): Promise<void> {
   if (!config.sessionFile) throw new Error("Set BOOKORBIT_SESSION_FILE for native SSO.");
+  const ttlSeconds = Number(env.SSO_ENROLLMENT_TTL_SECONDS ?? "300");
+  if (!Number.isInteger(ttlSeconds) || ttlSeconds < 1 || ttlSeconds > 1800)
+    throw new Error("SSO_ENROLLMENT_TTL_SECONDS must be an integer from 1 to 1800.");
   const expectedIssuer = env.SSO_EXPECTED_ISSUER?.trim();
   const expectedSubject = env.SSO_EXPECTED_SUBJECT?.trim();
   if (Boolean(expectedIssuer) !== Boolean(expectedSubject))
@@ -171,6 +180,7 @@ export async function nativeLogin(
         return;
       }
       if (!attempt) {
+        console.error("Native SSO callback rejected (no_pending_attempt).");
         res.writeHead(400).end("Invalid or expired sign-in callback.");
         return;
       }
@@ -178,7 +188,10 @@ export async function nativeLogin(
       let code: string;
       try {
         code = callbackCode(url, state);
-      } catch {
+      } catch (error) {
+        const reason =
+          error instanceof InvalidCallbackError ? error.reason : "invalid_callback";
+        console.error(`Native SSO callback rejected (${reason}).`);
         res.writeHead(400).end("Invalid or expired sign-in callback.");
         return;
       }
@@ -268,16 +281,16 @@ export async function nativeLogin(
     function startAttempt(next: typeof firstAttempt) {
       attempt = next;
       console.error(
-        `Complete native BookOrbit sign-in:\n${next.authorization.href}\nWaiting up to five minutes.`,
+        `Complete native BookOrbit sign-in:\n${next.authorization.href}\nWaiting up to ${ttlSeconds} seconds.`,
       );
       timer = setTimeout(() => {
         attempt = undefined;
         if (!continuous) {
-          finish(new Error("SSO enrollment expired after five minutes."));
+          finish(new Error(`SSO enrollment expired after ${ttlSeconds} seconds.`));
           return;
         }
         renewAttempt();
-      }, 300_000);
+      }, ttlSeconds * 1000);
     }
     function renewAttempt() {
       void prepareAttempt().then(startAttempt, finish);

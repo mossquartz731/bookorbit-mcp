@@ -171,6 +171,7 @@ test(
       {
         env: {
           SSO_REDIRECT_URI: redirect,
+          SSO_ENROLLMENT_TTL_SECONDS: "1800",
           SSO_EXPECTED_ISSUER: issuer,
           SSO_EXPECTED_SUBJECT: subject,
         },
@@ -186,8 +187,14 @@ test(
     assert.equal(first.searchParams.has("prompt"), false);
     assert.equal((await localFetch(`${origin}/mcp`, { method: "POST" })).status, 503);
     t.mock.timers.tick(300_000);
+    assert.equal(attempts, 1);
+    t.mock.timers.tick(1_500_000);
     await renewalStarted.promise;
     assert.equal((await localFetch(`${origin}/mcp`, { method: "POST" })).status, 503);
+    assert.equal(
+      (await callback(first.searchParams.get("state"), "expired")).status,
+      400,
+    );
     allowRenewal.resolve();
     const second = await secondLink.promise;
     assert.equal(second.searchParams.has("prompt"), false);
@@ -199,6 +206,20 @@ test(
       (await callback(first.searchParams.get("state"), "expired")).status,
       400,
     );
+    const secondState = second.searchParams.get("state");
+    for (const query of ["code=one&code=duplicate", "error=synthetic-idp-denial"]) {
+      const response = await localFetch(
+        `${origin}/oauth2-callback?bookorbit_mcp=1&state=${secondState}&${query}`,
+      );
+      assert.equal(response.status, 400);
+      assert.equal(await response.text(), "Invalid or expired sign-in callback.");
+    }
+    assert.deepEqual(diagnostics, [
+      "Native SSO callback rejected (no_pending_attempt).",
+      "Native SSO callback rejected (invalid_state).",
+      "Native SSO callback rejected (invalid_code).",
+      "Native SSO callback rejected (idp_error).",
+    ]);
     assert.equal(exchanged, 0);
     const wrongUser = await callback(
       second.searchParams.get("state"),
