@@ -38,6 +38,8 @@ SSO_PROVIDER=authentik
 SSO_REDIRECT_URI=https://books.example.com/oauth2-callback?bookorbit_mcp=1
 ```
 
+Set `SSO_EXPECTED_ISSUER` and `SSO_EXPECTED_SUBJECT` together to require a specific OIDC identity before the connector saves an enrollment.
+
 Allow the existing reverse proxy to reach TCP 3000 **only during enrollment**.
 The ordinary HTTP serving process has no login or callback endpoint.
 

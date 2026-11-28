@@ -10,6 +10,16 @@ const providerSchema = z.object({
   scopes: z.string(),
 });
 
+const linkedIdentitiesSchema = z.array(
+  z.object({
+    providerSlug: z.string(),
+    oidcIssuer: z.string(),
+    oidcSubject: z.string(),
+  }),
+);
+
+class UnexpectedEnrollmentIdentityError extends Error {}
+
 /** Reuse BookOrbit's allowed web callback without taking over its normal reader callback. */
 export function validateRedirect(baseUrl: string, raw: string): URL {
   const redirect = new URL(raw);
@@ -50,6 +60,10 @@ export async function nativeLogin(
   { env = process.env, continuous = false } = {},
 ): Promise<void> {
   if (!config.sessionFile) throw new Error("Set BOOKORBIT_SESSION_FILE for native SSO.");
+  const expectedIssuer = env.SSO_EXPECTED_ISSUER?.trim();
+  const expectedSubject = env.SSO_EXPECTED_SUBJECT?.trim();
+  if (Boolean(expectedIssuer) !== Boolean(expectedSubject))
+    throw new Error("Set SSO_EXPECTED_ISSUER and SSO_EXPECTED_SUBJECT together.");
   const store = new SessionStore(config.sessionFile, config.client.baseUrl);
   let existing;
   try {
@@ -63,12 +77,18 @@ export async function nativeLogin(
     );
   const redirect = validateRedirect(config.client.baseUrl, env.SSO_REDIRECT_URI ?? "");
   const api = `${config.client.baseUrl}/api/v1`;
-  async function json(path: string, body?: unknown): Promise<unknown> {
+  async function json(
+    path: string,
+    body?: unknown,
+    accessToken?: string,
+  ): Promise<unknown> {
+    const headers = new Headers({ "Content-Type": "application/json" });
+    if (accessToken) headers.set("Authorization", `Bearer ${accessToken}`);
     const response = await fetch(`${api}${path}`, {
       method: body === undefined ? "GET" : "POST",
       redirect: "error",
       signal: AbortSignal.timeout(30_000),
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     if (!response.ok)
@@ -185,6 +205,23 @@ export async function nativeLogin(
           })
           .parse(body);
         try {
+          if (expectedIssuer && expectedSubject) {
+            // BookOrbit links the validated callback identity to this session's user.
+            const identities = linkedIdentitiesSchema.parse(
+              await json("/auth/oidc/identities", undefined, credentials.accessToken),
+            );
+            if (
+              !identities.some(
+                (identity) =>
+                  identity.providerSlug === slug &&
+                  identity.oidcIssuer === expectedIssuer &&
+                  identity.oidcSubject === expectedSubject,
+              )
+            )
+              throw new UnexpectedEnrollmentIdentityError(
+                "Sign in with the configured OIDC account to enroll Books MCP.",
+              );
+          }
           await store.save({
             credentials,
             baseUrl: config.client.baseUrl,
@@ -201,10 +238,17 @@ export async function nativeLogin(
         res.end("BookOrbit MCP enrolled. You can close this window.");
         finish();
       } catch (error) {
-        if (error instanceof SessionIdentityError) {
+        if (
+          error instanceof SessionIdentityError ||
+          error instanceof UnexpectedEnrollmentIdentityError
+        ) {
           res
             .writeHead(403)
-            .end("Sign in with the previously enrolled BookOrbit account.");
+            .end(
+              error instanceof UnexpectedEnrollmentIdentityError
+                ? error.message
+                : "Sign in with the previously enrolled BookOrbit account.",
+            );
           if (continuous) {
             console.error(error.message);
             renewAttempt();

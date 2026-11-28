@@ -95,9 +95,13 @@ test(
     const firstLink = Promise.withResolvers<URL>();
     const secondLink = Promise.withResolvers<URL>();
     const thirdLink = Promise.withResolvers<URL>();
+    const fourthLink = Promise.withResolvers<URL>();
+    const fifthLink = Promise.withResolvers<URL>();
     const renewalStarted = Promise.withResolvers<void>();
     const allowRenewal = Promise.withResolvers<void>();
-    const links = [firstLink, secondLink, thirdLink];
+    const links = [firstLink, secondLink, thirdLink, fourthLink, fifthLink];
+    const issuer = "https://sso.example/application/o/books/";
+    const subject = "reader-subject";
     const diagnostics: string[] = [];
     const localFetch = globalThis.fetch;
     const revoked: string[] = [];
@@ -131,14 +135,27 @@ test(
         revoked.push(JSON.parse(String(init?.body)).refreshToken);
         return Response.json({});
       }
+      if (pathname === "/api/v1/auth/oidc/identities") {
+        const token = new Headers(init?.headers).get("Authorization");
+        assert.equal(init?.method, "GET");
+        assert.match(token ?? "", /^Bearer [a-z-]+$/);
+        return Response.json([
+          {
+            providerSlug: "fixture",
+            oidcIssuer:
+              token === "Bearer wrong-issuer" ? "https://other.example/" : issuer,
+            oidcSubject: token === "Bearer wrong-subject" ? "another-subject" : subject,
+          },
+        ]);
+      }
       assert.equal(pathname, "/api/v1/auth/oidc/callback");
       const { code } = JSON.parse(String(init?.body));
-      const allowed = code === "correct";
+      const savedUser = code !== "wrong-local-user";
       exchanged++;
       return Response.json({
-        user: { id: allowed ? 7 : 8, username: allowed ? "reader" : "other" },
-        accessToken: "fixture",
-        refreshToken: (allowed ? "b" : "a").repeat(64),
+        user: { id: savedUser ? 7 : 8, username: savedUser ? "reader" : "other" },
+        accessToken: code,
+        refreshToken: (code === "correct" ? "b" : "a").repeat(64),
       });
     });
     t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -151,7 +168,14 @@ test(
         host: "127.0.0.1",
         port,
       },
-      { env: { SSO_REDIRECT_URI: redirect }, continuous: true },
+      {
+        env: {
+          SSO_REDIRECT_URI: redirect,
+          SSO_EXPECTED_ISSUER: issuer,
+          SSO_EXPECTED_SUBJECT: subject,
+        },
+        continuous: true,
+      },
     );
     function callback(state: string | null, code: string) {
       return localFetch(
@@ -176,14 +200,29 @@ test(
       400,
     );
     assert.equal(exchanged, 0);
-    const wrongUser = await callback(second.searchParams.get("state"), "wrong");
+    const wrongUser = await callback(
+      second.searchParams.get("state"),
+      "wrong-local-user",
+    );
     assert.equal(wrongUser.status, 403);
     assert.doesNotMatch(await wrongUser.text(), /"reader"/);
-    assert.deepEqual(revoked, ["a".repeat(64)]);
     assert.match(diagnostics.join("\n"), /username "reader"/);
     assert.equal((await store.load()).credentials, null);
     const third = await thirdLink.promise;
-    const signedIn = await callback(third.searchParams.get("state"), "correct");
+    const wrongIssuer = await callback(third.searchParams.get("state"), "wrong-issuer");
+    assert.equal(wrongIssuer.status, 403);
+    assert.match(await wrongIssuer.text(), /configured OIDC account/);
+    assert.equal((await store.load()).credentials, null);
+    const fourth = await fourthLink.promise;
+    const wrongSubject = await callback(
+      fourth.searchParams.get("state"),
+      "wrong-subject",
+    );
+    assert.equal(wrongSubject.status, 403);
+    assert.equal((await store.load()).credentials, null);
+    assert.deepEqual(revoked, Array(3).fill("a".repeat(64)));
+    const fifth = await fifthLink.promise;
+    const signedIn = await callback(fifth.searchParams.get("state"), "correct");
     assert.equal(signedIn.status, 200);
     assert.match(await signedIn.text(), /BookOrbit MCP enrolled/);
     await enrollment;
