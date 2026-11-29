@@ -1,9 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, stat, chmod } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, stat, chmod } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer as createTcpServer } from "node:net";
+import { createHash } from "node:crypto";
+import { get, type IncomingMessage } from "node:http";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { BookOrbitClient } from "../src/bookorbit-client.js";
 import { BookCache } from "../src/cache.js";
@@ -11,7 +13,12 @@ import { BookService } from "../src/book-service.js";
 import { registerTools } from "../src/tools.js";
 import { httpHandler } from "../src/http.js";
 import { parsePdf } from "../src/pdf-text.js";
-import { callbackCode, nativeLogin, validateRedirect } from "../src/native-login.js";
+import {
+  callbackCode,
+  loadVerifiedSavedSession,
+  nativeLogin,
+  validateRedirect,
+} from "../src/native-login.js";
 import { SessionStore } from "../src/session.js";
 
 const pdf = await readFile(new URL("./fixtures/outline.pdf", import.meta.url));
@@ -68,8 +75,67 @@ test("native SSO callback accepts only the existing marked HTTPS callback and ex
     );
 });
 
+test("startup verifies saved sessions, archives definitive rejections privately, and preserves records during outages", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "bookorbit-startup-identity-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new SessionStore(join(dir, "session.json"), "https://books.example");
+  const issuer = "https://sso.example/application/o/books/";
+  const expected = {
+    SSO_EXPECTED_ISSUER: issuer,
+    SSO_EXPECTED_SUBJECT: "approved-subject",
+  };
+  const prior = {
+    baseUrl: store.baseUrl,
+    userId: 7,
+    username: "previous-reader",
+    credentials: { accessToken: "previous-token", refreshToken: "a".repeat(64) },
+  };
+  await store.save(prior);
+  const original = await readFile(store.path, "utf8");
+  let mode: "matched" | "wrong" | "denied" | "outage" = "matched";
+  t.mock.method(globalThis, "fetch", async (input: string, init?: RequestInit) => {
+    assert.equal(new URL(input).pathname, "/api/v1/auth/oidc/identities");
+    assert.equal(
+      new Headers(init?.headers).get("Authorization"),
+      "Bearer previous-token",
+    );
+    if (mode === "outage") return new Response(null, { status: 503 });
+    if (mode === "denied") return new Response(null, { status: 401 });
+    return Response.json([
+      {
+        providerSlug: "fixture",
+        oidcIssuer: issuer,
+        oidcSubject: mode === "matched" ? "approved-subject" : "previous-subject",
+      },
+    ]);
+  });
+  assert.deepEqual(await loadVerifiedSavedSession(store, expected), prior);
+  assert.equal(await readFile(store.path, "utf8"), original);
+
+  mode = "outage";
+  await assert.rejects(loadVerifiedSavedSession(store, expected), /unavailable/);
+  assert.equal(await readFile(store.path, "utf8"), original);
+  assert.deepEqual(await readdir(dir), ["session.json"]);
+
+  for (const rejection of ["wrong", "denied"] as const) {
+    mode = rejection;
+    assert.equal(await loadVerifiedSavedSession(store, expected), undefined);
+    await assert.rejects(store.load(), { code: "ENOENT" });
+    const archives = await readdir(dir);
+    assert.equal(archives.length, rejection === "wrong" ? 1 : 2);
+    for (const archive of archives) {
+      assert.match(archive, /^session[.]json[.]unverified[.]/);
+      assert.equal(await readFile(join(dir, archive), "utf8"), original);
+      assert.equal((await stat(join(dir, archive))).mode & 0o077, 0);
+    }
+    if (rejection === "wrong") await store.save(prior);
+  }
+  await store.save({ ...prior, userId: 8, username: "approved-reader" });
+  assert.equal((await store.load()).userId, 8);
+});
+
 test(
-  "HTTP enrollment keeps its listener and the expected account across expired and rejected attempts",
+  "HTTP enrollment starts on demand, keeps attempts independent and saves only the expected account",
   { timeout: 10_000 },
   async (t) => {
     const dir = await mkdtemp(join(tmpdir(), "bookorbit-enrollment-"));
@@ -78,7 +144,7 @@ test(
     await store.save({
       baseUrl: store.baseUrl,
       userId: 7,
-      username: "reader",
+      username: "approved-reader",
       credentials: null,
     });
     const port = await new Promise<number>((resolve, reject) => {
@@ -92,24 +158,18 @@ test(
     });
     const origin = `http://127.0.0.1:${port}`;
     const redirect = `${store.baseUrl}/oauth2-callback?bookorbit_mcp=1`;
-    const firstLink = Promise.withResolvers<URL>();
-    const secondLink = Promise.withResolvers<URL>();
-    const thirdLink = Promise.withResolvers<URL>();
-    const fourthLink = Promise.withResolvers<URL>();
-    const fifthLink = Promise.withResolvers<URL>();
-    const renewalStarted = Promise.withResolvers<void>();
-    const allowRenewal = Promise.withResolvers<void>();
-    const links = [firstLink, secondLink, thirdLink, fourthLink, fifthLink];
+    const listening = Promise.withResolvers<void>();
     const issuer = "https://sso.example/application/o/books/";
-    const subject = "reader-subject";
+    const subject = "approved-subject";
     const diagnostics: string[] = [];
     const localFetch = globalThis.fetch;
     const revoked: string[] = [];
+    const authorizations = new Map<string, URL>();
     let attempts = 0;
     let exchanged = 0;
     t.mock.method(console, "error", (message: string) => {
-      if (message.startsWith("Complete native BookOrbit sign-in:")) {
-        links.shift()?.resolve(new URL(message.split("\n")[1]));
+      if (message.startsWith("BookOrbit MCP enrollment is waiting at")) {
+        listening.resolve();
       } else {
         diagnostics.push(message);
       }
@@ -122,10 +182,6 @@ test(
         ]);
       if (pathname.endsWith("/state")) {
         const state = `state-${++attempts}`;
-        if (attempts === 2) {
-          renewalStarted.resolve();
-          await allowRenewal.promise;
-        }
         return Response.json({
           state,
           authorizationEndpoint: "https://sso.example/authorize",
@@ -137,7 +193,7 @@ test(
       }
       if (pathname === "/api/v1/auth/oidc/identities") {
         const token = new Headers(init?.headers).get("Authorization");
-        assert.equal(init?.method, "GET");
+        assert.equal(init?.method ?? "GET", "GET");
         assert.match(token ?? "", /^Bearer [a-z-]+$/);
         return Response.json([
           {
@@ -149,16 +205,25 @@ test(
         ]);
       }
       assert.equal(pathname, "/api/v1/auth/oidc/callback");
-      const { code } = JSON.parse(String(init?.body));
+      const { code, codeVerifier, nonce, state } = JSON.parse(String(init?.body));
+      const authorization = authorizations.get(state);
+      assert.equal(
+        createHash("sha256").update(codeVerifier).digest("base64url"),
+        authorization?.searchParams.get("code_challenge"),
+      );
+      assert.equal(nonce, authorization?.searchParams.get("nonce"));
       const savedUser = code !== "wrong-local-user";
       exchanged++;
       return Response.json({
-        user: { id: savedUser ? 7 : 8, username: savedUser ? "reader" : "other" },
+        user: {
+          id: savedUser ? 7 : 8,
+          username: savedUser ? "approved-reader" : "other",
+        },
         accessToken: code,
         refreshToken: (code === "correct" ? "b" : "a").repeat(64),
       });
     });
-    t.mock.timers.enable({ apis: ["setTimeout"] });
+    t.mock.timers.enable({ apis: ["Date"] });
     const enrollment = nativeLogin(
       {
         client: { baseUrl: store.baseUrl },
@@ -183,29 +248,47 @@ test(
         `${origin}/oauth2-callback?bookorbit_mcp=1&state=${state}&code=${code}`,
       );
     }
-    const first = await firstLink.promise;
-    assert.equal(first.searchParams.has("prompt"), false);
+    async function startAttempt() {
+      const response = await new Promise<IncomingMessage>((resolve, reject) => {
+        get(
+          {
+            hostname: "127.0.0.1",
+            port,
+            path: "/mcp/enroll",
+            headers: { Host: "books.example" },
+          },
+          resolve,
+        ).on("error", reject);
+      });
+      response.resume();
+      assert.equal(response.statusCode, 302);
+      assert.equal(response.headers["cache-control"], "no-store");
+      const location = response.headers.location;
+      assert.ok(location);
+      const authorization = new URL(location);
+      assert.equal(authorization.origin, "https://sso.example");
+      assert.equal(authorization.searchParams.has("prompt"), false);
+      assert.equal(authorization.searchParams.get("code_challenge_method"), "S256");
+      const state = authorization.searchParams.get("state");
+      assert.ok(state);
+      authorizations.set(state, authorization);
+      return authorization;
+    }
+    await listening.promise;
+    assert.equal(attempts, 0);
     assert.equal((await localFetch(`${origin}/mcp`, { method: "POST" })).status, 503);
-    t.mock.timers.tick(300_000);
-    assert.equal(attempts, 1);
-    t.mock.timers.tick(1_500_000);
-    await renewalStarted.promise;
-    assert.equal((await localFetch(`${origin}/mcp`, { method: "POST" })).status, 503);
-    assert.equal(
-      (await callback(first.searchParams.get("state"), "expired")).status,
-      400,
-    );
-    allowRenewal.resolve();
-    const second = await secondLink.promise;
-    assert.equal(second.searchParams.has("prompt"), false);
-    assert.notEqual(
-      first.searchParams.get("code_challenge"),
-      second.searchParams.get("code_challenge"),
-    );
-    assert.equal(
-      (await callback(first.searchParams.get("state"), "expired")).status,
-      400,
-    );
+    assert.equal((await localFetch(`${origin}/mcp/enroll`)).status, 403);
+    assert.equal((await callback("unsolicited", "code")).status, 400);
+    const first = await startAttempt();
+    const second = await startAttempt();
+    for (const parameter of ["state", "nonce", "code_challenge"]) {
+      assert.ok(first.searchParams.get(parameter));
+      assert.notEqual(
+        first.searchParams.get(parameter),
+        second.searchParams.get(parameter),
+      );
+    }
+    assert.equal((await callback("wrong-state", "code")).status, 400);
     const secondState = second.searchParams.get("state");
     for (const query of ["code=one&code=duplicate", "error=synthetic-idp-denial"]) {
       const response = await localFetch(
@@ -221,20 +304,28 @@ test(
       "Native SSO callback rejected (idp_error).",
     ]);
     assert.equal(exchanged, 0);
-    const wrongUser = await callback(
-      second.searchParams.get("state"),
-      "wrong-local-user",
-    );
+    t.mock.timers.tick(300_000);
+    const wrongUser = await callback(first.searchParams.get("state"), "wrong-local-user");
     assert.equal(wrongUser.status, 403);
-    assert.doesNotMatch(await wrongUser.text(), /"reader"/);
-    assert.match(diagnostics.join("\n"), /username "reader"/);
+    assert.doesNotMatch(await wrongUser.text(), /"approved-reader"/);
+    assert.match(diagnostics.join("\n"), /username "approved-reader"/);
     assert.equal((await store.load()).credentials, null);
-    const third = await thirdLink.promise;
-    const wrongIssuer = await callback(third.searchParams.get("state"), "wrong-issuer");
+    assert.equal(
+      (await callback(first.searchParams.get("state"), "wrong-local-user")).status,
+      400,
+    );
+    const wrongIssuer = await callback(second.searchParams.get("state"), "wrong-issuer");
     assert.equal(wrongIssuer.status, 403);
     assert.match(await wrongIssuer.text(), /configured OIDC account/);
     assert.equal((await store.load()).credentials, null);
-    const fourth = await fourthLink.promise;
+    const third = await startAttempt();
+    t.mock.timers.tick(1_800_000);
+    assert.equal(
+      (await callback(third.searchParams.get("state"), "expired")).status,
+      400,
+    );
+    assert.ok(diagnostics.includes("Native SSO callback rejected (expired_attempt)."));
+    const fourth = await startAttempt();
     const wrongSubject = await callback(
       fourth.searchParams.get("state"),
       "wrong-subject",
@@ -242,11 +333,12 @@ test(
     assert.equal(wrongSubject.status, 403);
     assert.equal((await store.load()).credentials, null);
     assert.deepEqual(revoked, Array(3).fill("a".repeat(64)));
-    const fifth = await fifthLink.promise;
+    const fifth = await startAttempt();
     const signedIn = await callback(fifth.searchParams.get("state"), "correct");
     assert.equal(signedIn.status, 200);
     assert.match(await signedIn.text(), /BookOrbit MCP enrolled/);
     await enrollment;
+    assert.equal((await store.load()).username, "approved-reader");
     assert.equal((await store.load()).credentials?.refreshToken, "b".repeat(64));
   },
 );

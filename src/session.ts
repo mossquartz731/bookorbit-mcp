@@ -41,6 +41,10 @@ export class SessionStore {
     return session;
   }
 
+  async archive(): Promise<void> {
+    await rename(this.path, `${this.path}.unverified.${randomUUID()}`);
+  }
+
   async save(session: NativeSession): Promise<void> {
     const validated = sessionSchema.parse(session);
     let existing: NativeSession | undefined;

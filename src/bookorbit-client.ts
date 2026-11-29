@@ -95,6 +95,10 @@ export class BookOrbitClient {
     return this.getJson<BookDetail>(`/books/${id}`);
   }
 
+  async getLinkedOidcIdentities(): Promise<unknown> {
+    return this.getJson<unknown>("/auth/oidc/identities");
+  }
+
   /** Download only an attached file selected from an authorized book's metadata. */
   async getBookFile(
     bookId: number,

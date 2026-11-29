@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { serve } from "@hono/node-server";
 import { httpHandler } from "./http.js";
-import { nativeLogin } from "./native-login.js";
+import { loadVerifiedSavedSession, nativeLogin } from "./native-login.js";
 import { SessionStore } from "./session.js";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -40,12 +40,7 @@ async function main(): Promise<void> {
     ? new SessionStore(config.sessionFile, config.client.baseUrl)
     : undefined;
   for (;;) {
-    let session;
-    try {
-      session = await sessionStore?.load();
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-    }
+    let session = sessionStore ? await loadVerifiedSavedSession(sessionStore) : undefined;
     if (sessionStore && !session?.credentials) {
       if (config.transport !== "http")
         throw new Error("Complete native SSO enrollment with bookorbit-mcp login.");
@@ -82,7 +77,11 @@ async function main(): Promise<void> {
         `[::1]:${config.port}`,
       ];
       const listener = serve({
-        fetch: httpHandler(createServer, allowedHosts),
+        fetch: httpHandler(
+          createServer,
+          allowedHosts,
+          sessionStore ? new URL(config.client.baseUrl).host : undefined,
+        ),
         hostname: config.host,
         port: config.port,
       });
