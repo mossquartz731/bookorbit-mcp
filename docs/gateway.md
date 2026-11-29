@@ -38,7 +38,7 @@ SSO_PROVIDER=authentik
 SSO_REDIRECT_URI=https://books.example.com/oauth2-callback?bookorbit_mcp=1
 ```
 
-Set `SSO_EXPECTED_ISSUER` and `SSO_EXPECTED_SUBJECT` together to require a specific OIDC identity. Before HTTP or stdio serves a saved session, the connector checks its access credential against BookOrbit's linked identities. It atomically moves a wrong-account, rejected, or credential-free record to a private sibling backup and waits for enrollment. A transient verification error leaves the file untouched and startup fails closed. The backup keeps the original credential for operator rollback while the new account's library is verified.
+Set `SSO_EXPECTED_ISSUER` and `SSO_EXPECTED_SUBJECT` together to require a specific OIDC identity. Before HTTP or stdio serves a saved session, the connector checks BookOrbit's linked identities. A 401 triggers one refresh and the rotated credential is saved before retrying the identity check. It moves a wrong-account record or a definitively denied session to a private sibling backup and waits for enrollment. A transient error leaves the active record in place and startup fails closed. The backup keeps the last saved credential for rollback while the operator verifies the new account's library.
 
 Keep the enrollment start and callback on the existing BookOrbit access boundary. The serving process reports enrollment status at the start address after sign-in.
 

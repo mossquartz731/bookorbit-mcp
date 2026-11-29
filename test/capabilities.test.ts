@@ -92,7 +92,7 @@ test("startup verifies saved sessions, archives definitive rejections privately,
   };
   await store.save(prior);
   const original = await readFile(store.path, "utf8");
-  let mode: "matched" | "wrong" | "denied" | "outage" = "matched";
+  let mode: "matched" | "wrong" | "outage" = "matched";
   t.mock.method(globalThis, "fetch", async (input: string, init?: RequestInit) => {
     assert.equal(new URL(input).pathname, "/api/v1/auth/oidc/identities");
     assert.equal(
@@ -100,7 +100,6 @@ test("startup verifies saved sessions, archives definitive rejections privately,
       "Bearer previous-token",
     );
     if (mode === "outage") return new Response(null, { status: 503 });
-    if (mode === "denied") return new Response(null, { status: 401 });
     return Response.json([
       {
         providerSlug: "fixture",
@@ -117,21 +116,103 @@ test("startup verifies saved sessions, archives definitive rejections privately,
   assert.equal(await readFile(store.path, "utf8"), original);
   assert.deepEqual(await readdir(dir), ["session.json"]);
 
-  for (const rejection of ["wrong", "denied"] as const) {
-    mode = rejection;
-    assert.equal(await loadVerifiedSavedSession(store, expected), undefined);
-    await assert.rejects(store.load(), { code: "ENOENT" });
-    const archives = await readdir(dir);
-    assert.equal(archives.length, rejection === "wrong" ? 1 : 2);
-    for (const archive of archives) {
-      assert.match(archive, /^session[.]json[.]unverified[.]/);
-      assert.equal(await readFile(join(dir, archive), "utf8"), original);
-      assert.equal((await stat(join(dir, archive))).mode & 0o077, 0);
-    }
-    if (rejection === "wrong") await store.save(prior);
-  }
+  mode = "wrong";
+  assert.equal(await loadVerifiedSavedSession(store, expected), undefined);
+  await assert.rejects(store.load(), { code: "ENOENT" });
+  const [archive, ...others] = await readdir(dir);
+  assert.equal(others.length, 0);
+  assert.match(archive, /^session[.]json[.]unverified[.]/);
+  assert.equal(await readFile(join(dir, archive), "utf8"), original);
+  assert.equal((await stat(join(dir, archive))).mode & 0o077, 0);
   await store.save({ ...prior, userId: 8, username: "approved-reader" });
   assert.equal((await store.load()).userId, 8);
+});
+
+test("startup refreshes an expired access credential before deciding whether to archive", async (t) => {
+  for (const scenario of [
+    "matching",
+    "wrong_identity",
+    "revoked_refresh",
+    "refresh_outage",
+    "verification_outage",
+    "network_outage",
+  ] as const) {
+    await t.test(scenario, async (t) => {
+      const dir = await mkdtemp(join(tmpdir(), "bookorbit-startup-refresh-"));
+      t.after(() => rm(dir, { recursive: true, force: true }));
+      const store = new SessionStore(join(dir, "session.json"), "https://books.example");
+      const issuer = "https://sso.example/application/o/books/";
+      const expected = {
+        SSO_EXPECTED_ISSUER: issuer,
+        SSO_EXPECTED_SUBJECT: "approved-subject",
+      };
+      const original = {
+        baseUrl: store.baseUrl,
+        userId: 7,
+        credentials: { accessToken: "expired-token", refreshToken: "a".repeat(64) },
+      };
+      const rotated = {
+        ...original,
+        credentials: { accessToken: "rotated-token", refreshToken: "b".repeat(64) },
+      };
+      await store.save(original);
+      let refreshes = 0;
+      t.mock.method(globalThis, "fetch", async (input: string, init?: RequestInit) => {
+        const { pathname } = new URL(input);
+        if (pathname === "/api/v1/auth/refresh") {
+          refreshes++;
+          assert.equal(
+            JSON.parse(String(init?.body)).refreshToken,
+            original.credentials.refreshToken,
+          );
+          if (scenario === "revoked_refresh") return new Response(null, { status: 401 });
+          if (scenario === "refresh_outage") return new Response(null, { status: 503 });
+          if (scenario === "network_outage")
+            throw new TypeError("synthetic network failure");
+          return Response.json(rotated.credentials);
+        }
+        assert.equal(pathname, "/api/v1/auth/oidc/identities");
+        const token = new Headers(init?.headers).get("Authorization");
+        if (token === "Bearer expired-token") return new Response(null, { status: 401 });
+        assert.equal(token, "Bearer rotated-token");
+        assert.deepEqual(await store.load(), rotated);
+        if (scenario === "verification_outage")
+          return new Response(null, { status: 503 });
+        return Response.json([
+          {
+            providerSlug: "fixture",
+            oidcIssuer: issuer,
+            oidcSubject:
+              scenario === "wrong_identity" ? "previous-subject" : "approved-subject",
+          },
+        ]);
+      });
+
+      if (scenario === "matching") {
+        assert.deepEqual(await loadVerifiedSavedSession(store, expected), rotated);
+        assert.deepEqual(await readdir(dir), ["session.json"]);
+      } else if (scenario === "wrong_identity" || scenario === "revoked_refresh") {
+        assert.equal(await loadVerifiedSavedSession(store, expected), undefined);
+        await assert.rejects(store.load(), { code: "ENOENT" });
+        const [backup, ...others] = await readdir(dir);
+        assert.equal(others.length, 0);
+        assert.match(backup, /^session[.]json[.]unverified[.]/);
+        assert.deepEqual(
+          JSON.parse(await readFile(join(dir, backup), "utf8")),
+          scenario === "wrong_identity" ? rotated : original,
+        );
+        assert.equal((await stat(join(dir, backup))).mode & 0o077, 0);
+      } else {
+        await assert.rejects(loadVerifiedSavedSession(store, expected), /unavailable/);
+        assert.deepEqual(await readdir(dir), ["session.json"]);
+        assert.deepEqual(
+          await store.load(),
+          scenario === "verification_outage" ? rotated : original,
+        );
+      }
+      assert.equal(refreshes, 1);
+    });
+  }
 });
 
 test(

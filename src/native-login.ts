@@ -68,23 +68,27 @@ export async function loadVerifiedSavedSession(
   if (!expected) return session;
   let reason = "missing_credentials";
   if (session.credentials) {
-    // Verify the existing access token without rotating or revoking credentials
-    // that the operator may need to restore.
     const client = new BookOrbitClient({
       baseUrl: store.baseUrl,
-      token: session.credentials.accessToken,
+      session,
+      sessionStore: store,
+      preserveDeniedNativeSession: true,
     });
     try {
       if (await matchesExpectedOidcIdentity(client, expected, env.SSO_PROVIDER))
-        return session;
+        return store.load();
       reason = "unexpected_oidc_identity";
     } catch (error) {
-      if (!(error instanceof BookOrbitError) || ![401, 403].includes(error.status))
+      if (
+        !(error instanceof BookOrbitError) ||
+        error.status !== 401 ||
+        error.path !== "/auth/refresh"
+      )
         throw new Error(
           "BookOrbit is unavailable for saved-session identity verification.",
           { cause: error },
         );
-      reason = "access_credential_denied";
+      reason = "refresh_credential_denied";
     }
   }
   await store.archive();
