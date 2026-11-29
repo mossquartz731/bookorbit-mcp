@@ -1,10 +1,26 @@
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { ENROLLMENT_PATH } from "./native-login.js";
 
 /** Stateless SDK transport: no sticky sessions or per-client backend processes. */
-export function httpHandler(createServer: () => McpServer, allowedHosts: string[]) {
+export function httpHandler(
+  createServer: () => McpServer,
+  allowedHosts: string[],
+  enrollmentHost?: string,
+) {
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
+    if (
+      enrollmentHost &&
+      url.pathname === ENROLLMENT_PATH &&
+      (request.headers.get("host") ?? url.host) === enrollmentHost
+    ) {
+      if (request.method !== "GET")
+        return new Response(null, { status: 405, headers: { Allow: "GET" } });
+      return new Response("BookOrbit MCP is enrolled.", {
+        headers: { "Cache-Control": "no-store" },
+      });
+    }
     if (url.pathname !== "/mcp") return new Response(null, { status: 404 });
     // Gateway-to-connector traffic is not a browser API. Do not enable CORS.
     if (

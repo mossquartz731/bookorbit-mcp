@@ -147,6 +147,7 @@ Set these as environment variables (or in a local `.env` — see `.env.example`)
 | `MCP_ALLOWED_HOSTS`                         | non-loopback HTTP | Comma-separated exact Host header values, including non-default ports |
 | `SSO_PROVIDER`                              | enrollment only   | Enabled BookOrbit provider slug; optional if exactly one exists       |
 | `SSO_REDIRECT_URI`                          | enrollment only   | Existing BookOrbit HTTPS origin + `/oauth2-callback?bookorbit_mcp=1`  |
+| `SSO_ENROLLMENT_TTL_SECONDS`                | enrollment only   | Pending sign-in window in seconds, default 300, maximum 1800          |
 
 HTTP is private gateway-to-connector transport, not a public authenticated API.
 Restrict it to the gateway with the existing network-policy/firewall owner.

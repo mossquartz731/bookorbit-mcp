@@ -44,6 +44,7 @@ export interface ClientConfig {
   session?: NativeSession;
   sessionStore?: SessionStore;
   onSessionExpired?: () => void;
+  preserveDeniedNativeSession?: boolean;
   /** Injectable for tests; defaults to global fetch. */
   fetchImpl?: typeof fetch;
 }
@@ -93,6 +94,10 @@ export class BookOrbitClient {
 
   async getBook(id: number): Promise<BookDetail> {
     return this.getJson<BookDetail>(`/books/${id}`);
+  }
+
+  async getLinkedOidcIdentities(): Promise<unknown> {
+    return this.getJson<unknown>("/auth/oidc/identities");
   }
 
   /** Download only an attached file selected from an authorized book's metadata. */
@@ -503,7 +508,11 @@ export class BookOrbitClient {
         await res.body?.cancel();
         if (!this.config.sessionStore)
           throw new Error("Native session requires a session store.");
-        await this.config.sessionStore.save({ ...this.nativeSession, credentials: null });
+        if (!this.config.preserveDeniedNativeSession)
+          await this.config.sessionStore.save({
+            ...this.nativeSession,
+            credentials: null,
+          });
         this.nativeSession = undefined;
         this.accessToken = null;
         this.config.onSessionExpired?.();

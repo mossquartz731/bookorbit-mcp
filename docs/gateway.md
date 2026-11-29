@@ -20,7 +20,7 @@ read that account's books and annotations.
 | Network    | Permit only LiteLLM to connector TCP 3000; do not publish `/mcp` through the public proxy                                         |
 | Connector  | `MCP_TRANSPORT=http`, private bind address, exact `MCP_ALLOWED_HOSTS` including port                                              |
 | Storage    | One process / one writable session file; private persistent session directory; bounded in-process text cache; one serving process |
-| Proxy      | Route only the marked BookOrbit callback below to the enrollment listener                                                         |
+| Proxy      | Route `GET /mcp/enroll` and only the marked BookOrbit callback below to the connector                                             |
 | IdP        | Add the exact marked redirect URI to the **existing BookOrbit OIDC client**, keeping its existing redirect URIs                   |
 | Operations | Disable/redact callback query access logs at proxy/IdP; never log native tokens                                                   |
 
@@ -38,17 +38,15 @@ SSO_PROVIDER=authentik
 SSO_REDIRECT_URI=https://books.example.com/oauth2-callback?bookorbit_mcp=1
 ```
 
-Allow the existing reverse proxy to reach TCP 3000 **only during enrollment**.
-The ordinary HTTP serving process has no login or callback endpoint.
+Set `SSO_EXPECTED_ISSUER` and `SSO_EXPECTED_SUBJECT` together to require a specific OIDC identity. Before HTTP or stdio serves a saved session, the connector checks BookOrbit's linked identities. A 401 triggers one refresh and the rotated credential is saved before retrying the identity check. It moves a wrong-account record or a definitively denied session to a private sibling backup and waits for enrollment. A transient error leaves the active record in place and startup fails closed. The backup keeps the last saved credential for rollback while the operator verifies the new account's library.
+
+Keep the enrollment start and callback on the existing BookOrbit access boundary. The serving process reports enrollment status at the start address after sign-in.
 
 ## Container first start
 
-HTTP mode enrolls through the same native login flow when credentials are absent, then serves HTTP in the same process. Mount a private persistent state directory, set the configuration
-below, and follow the authorization URL in the application's logs. A restart
-reuses the session. Enrollment expires after five minutes; normal controller
-restart policy permits a fresh attempt. No token copying, exec grant or bootstrap
-Job is needed. A TCP readiness check observes the listener during enrollment;
-verify MCP tool discovery after sign-in before declaring the deployment accepted.
+When the connector needs a session, open `https://books.example.com/mcp/enroll` in a private browser window and sign in with the expected account. Each visit starts a new attempt and redirects to the identity provider. Reopen the same address if an attempt expires. The start address requires a configured OIDC identity or an existing BookOrbit account binding. Use the local login command to bootstrap a deployment without either. During enrollment, the gateway receives HTTP 503 from `/mcp`. A TCP probe checks callback reachability. Verify MCP tool discovery after sign-in.
+
+The window defaults to five minutes. For an attended 30-minute window, set the BookOrbit server's `OIDC_STATE_TTL_SECS=1860` and the connector's `SSO_ENROLLMENT_TTL_SECONDS=1800`. The extra minute gives BookOrbit's state time to survive the callback exchange. The BookOrbit setting applies to all its OIDC sign-ins. Each attempt remains single-use and bound to its own state, nonce and PKCE verifier. HTTP 400 diagnostics log only which check failed.
 
 ## Native SSO enrollment
 
@@ -61,6 +59,14 @@ Example Caddy matcher inside the existing BookOrbit site; retain the normal
 BookOrbit handler after this narrowly matched handler:
 
 ```caddyfile
+@mcpEnrollmentStart {
+    path /mcp/enroll
+    method GET
+}
+handle @mcpEnrollmentStart {
+    reverse_proxy bookorbit-mcp.internal:3000
+}
+
 @mcpEnrollment {
     path /oauth2-callback
     query bookorbit_mcp=1
@@ -82,7 +88,7 @@ sign-in. This bounded command uses BookOrbit's public provider discovery and
 server-generated state, PKCE S256 and nonce, then calls BookOrbit's native OIDC
 callback API. BookOrbit owns code exchange, IdP credentials, identity validation
 and account mapping. The connector stores a mode-0600 native session atomically
-and exits after success or a five-minute timeout. It refuses to replace an existing credential-bearing session and pins re-enrollment to the previous BookOrbit user ID. No password, IdP client secret, copied browser cookie or
+and exits after success or the configured enrollment timeout. It refuses to replace an existing credential-bearing session and pins re-enrollment to the previous BookOrbit user ID. No password, IdP client secret, copied browser cookie or
 standalone authentication bridge is involved.
 
 Start the normal connector using the same installed entry point. On an expired
@@ -92,7 +98,7 @@ the BookOrbit account ID. HTTP drains its current responses and re-enters native
 on the same listener; the owner signs in again without editing a PVC or copying a
 token. Network/5xx failures retain the credential for retry. Normal inactivity expiry
 is respected, with no background keepalive. Re-enrollment with another account is
-refused and its newly issued session is revoked. Never share the rotating session
+refused and its newly issued session is revoked. The connector logs the expected username, or the BookOrbit user ID for older session files. Never share the rotating session
 file between processes or replicas. Stdio clients re-run the native login command
 and restart after such expiry.
 
